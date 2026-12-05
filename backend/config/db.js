@@ -5,30 +5,33 @@ if (!cached) {
   cached = globalThis.__mongooseCache = { conn: null, promise: null };
 }
 
-function normalizeMongoUri(rawUri) {
+function parseAndNormalizeMongoUri(rawUri) {
   const match = rawUri.match(/^(mongodb(?:\+srv)?:\/\/)([^/?]+)(.*)$/i);
-  if (!match) return rawUri;
+  if (!match) return { uri: rawUri, user: '', host: '' };
   const [, scheme, authority, rest] = match;
   const lastAt = authority.lastIndexOf('@');
-  if (lastAt === -1) return rawUri;
+  if (lastAt === -1) return { uri: rawUri, user: '', host: authority };
 
   const creds = authority.slice(0, lastAt);
   const host = authority.slice(lastAt + 1);
 
-  // If password contains unencoded special chars (like '@' in 'Name@2006'), encode it cleanly
   const firstColon = creds.indexOf(':');
-  if (firstColon !== -1 && creds.includes('@')) {
-    const user = creds.slice(0, firstColon);
-    const pass = creds.slice(firstColon + 1);
+  if (firstColon !== -1) {
+    const user = creds.slice(0, firstColon).trim();
+    let pass = creds.slice(firstColon + 1).trim();
+    // Strip accidental <...> template brackets around password if left from Atlas copy-paste
+    if (pass.startsWith('<') && pass.endsWith('>') && pass.length > 2) {
+      pass = pass.slice(1, -1).trim();
+    }
     let encodedPass;
     try {
       encodedPass = encodeURIComponent(decodeURIComponent(pass));
     } catch {
       encodedPass = encodeURIComponent(pass);
     }
-    return `${scheme}${user}:${encodedPass}@${host}${rest}`;
+    return { uri: `${scheme}${user}:${encodedPass}@${host}${rest}`, user, host };
   }
-  return rawUri;
+  return { uri: rawUri, user: creds, host };
 }
 
 export async function connectDB() {
@@ -37,13 +40,11 @@ export async function connectDB() {
     throw new Error('MONGODB_URI is required. Add MONGODB_URI in Vercel Settings -> Environment Variables and redeploy.');
   }
 
-  const uri = normalizeMongoUri(rawUri);
+  const { uri, user, host } = parseAndNormalizeMongoUri(rawUri);
 
   // Validate host part looks like a real hostname (not truncated like '2006')
-  const hostMatch = uri.match(/^mongodb(?:\+srv)?:\/\/(?:[^@/?]+@)?([^/?]+)/i);
-  const hostPart = hostMatch ? hostMatch[1] : '';
-  if (hostPart && !hostPart.includes('.') && !hostPart.startsWith('127.0.0.1') && !hostPart.startsWith('localhost')) {
-    throw new Error(`Invalid MONGODB_URI host "${hostPart}". Check that your Atlas cluster address (e.g. @cluster0.xxxxx.mongodb.net) is complete and any "@" in your password is encoded as "%40".`);
+  if (host && !host.includes('.') && !host.startsWith('127.0.0.1') && !host.startsWith('localhost')) {
+    throw new Error(`Invalid MONGODB_URI host "${host}". Check that your Atlas cluster address (e.g. @cluster0.xxxxx.mongodb.net) is complete.`);
   }
 
   if (cached.conn && mongoose.connection.readyState === 1) {
@@ -56,6 +57,9 @@ export async function connectDB() {
     }).catch(err => {
       cached.promise = null;
       console.error('MongoDB connection failed:', err.message);
+      if (/bad auth|Authentication failed/i.test(err.message)) {
+        throw new Error(`Atlas authentication failed for DB user "${user}" on "${host}". Verify this exact username and reset its password in MongoDB Atlas -> Security -> Database Access.`);
+      }
       throw err;
     });
   }
